@@ -1,12 +1,13 @@
 #!/usr/bin/env pwsh
 #
-# install.ps1 — install hermes-node on Windows and register it as a Task
-# Scheduler task that starts at user logon.
+# install.ps1 — install hermes-node on Windows and register it as a Windows
+# service (SCM) when run elevated, or as a per-user Task Scheduler task when
+# not.
 #
 # Downloads a release binary from GitHub Releases (https://github.com/blaspat/
 # hermes-node/releases), drops it in %LOCALAPPDATA%\Programs\hermes-node\
-# (and adds that directory to the user's PATH if missing), and registers a
-# per-user scheduled task that runs the binary at logon.
+# (and adds that directory to the user's PATH if missing), and registers the
+# auto-start entry.
 #
 # Parameters
 # ----------
@@ -40,24 +41,19 @@
 [CmdletBinding()]
 param(
   [string]$Version = $env:HERMES_NODE_VERSION,
-  [switch]$DryRun = [bool]::Parse((
-    if ($env:HERMES_NODE_DRY_RUN -eq '1') { 'True' } else { 'False' }
-  )),
+  [switch]$DryRun = ($env:HERMES_NODE_DRY_RUN -eq '1'),
   [switch]$PrintLayout,
-  [switch]$NoService = [bool]::Parse((
-    if ($env:HERMES_NODE_NO_SERVICE -eq '1') { 'True' } else { 'False' }
-  )),
+  [switch]$NoService = ($env:HERMES_NODE_NO_SERVICE -eq '1'),
   [switch]$Uninstall,
   [switch]$Yes = $false,
-  [string]$Repo = (
-    if ($env:HERMES_NODE_REPO) { $env:HERMES_NODE_REPO } else { 'blaspat/hermes-node' }
-  )
+  [string]$Repo = $(if ($env:HERMES_NODE_REPO) { $env:HERMES_NODE_REPO } else { 'blaspat/hermes-node' })
 )
 
 $ErrorActionPreference = 'Stop'
 $script:LogPrefix = '==>'
 $script:BinName = 'hermes-node'
 $script:TaskName = 'HermesNode'
+$script:ServiceName = 'hermes-node'   # must match windowsServiceName in the Go binary
 
 function Write-Log {
   param([string]$Message)
@@ -110,8 +106,26 @@ $AssetName = "$script:BinName-windows-$AssetArch.exe"
 # Path resolution
 # ---------------------------------------------------------------------------
 
+function Test-IsElevated {
+  # Guarded so -PrintLayout also works on non-Windows hosts (CI).
+  try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  } catch {
+    return $false
+  }
+  (New-Object Security.Principal.WindowsPrincipal $id).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Registering an SCM service needs admin. Elevated installs get a real
+# auto-start service; otherwise we keep the per-user logon task.
+$UseService = (-not $NoService) -and (Test-IsElevated)
+
 $BinDir = if ($env:HERMES_NODE_BIN_DIR) { $env:HERMES_NODE_BIN_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\hermes-node' }
-$ConfigDir = if ($env:HERMES_NODE_CONFIG_DIR) { $env:HERMES_NODE_CONFIG_DIR } else { Join-Path $env:APPDATA 'hermes-node' }
+# A service runs as LocalSystem, where %APPDATA% is the system profile. Keep
+# the config in ProgramData so the operator edits the file the service reads.
+$ConfigDir = if ($env:HERMES_NODE_CONFIG_DIR) { $env:HERMES_NODE_CONFIG_DIR } elseif ($UseService) { Join-Path $env:ProgramData 'hermes-node' } else { Join-Path $env:APPDATA 'hermes-node' }
+$ConfigPath = Join-Path $ConfigDir 'config.toml'
 $BinPath = Join-Path $BinDir "$script:BinName.exe"
 $TaskCmd = "`"$BinPath`""
 
@@ -127,8 +141,8 @@ if ($PrintLayout) {
     binary       = $BinPath
     config_dir   = $ConfigDir
     service      = [ordered]@{
-      kind     = 'task-scheduler'
-      task     = $script:TaskName
+      kind     = if ($UseService) { 'windows-service' } else { 'task-scheduler' }
+      name     = if ($UseService) { $script:ServiceName } else { $script:TaskName }
     }
     version_requested = if ($Version) { $Version } else { 'latest' }
     dry_run     = [bool]$DryRun
@@ -205,6 +219,16 @@ function Invoke-Actual {
 
 function Invoke-Uninstall {
   Write-Log "uninstalling $script:BinName"
+
+  # Stop + remove the SCM service (elevated install) and/or the logon task.
+  $svc = Get-Service -Name $script:ServiceName -ErrorAction SilentlyContinue
+  if ($svc) {
+    Invoke-Actual -WhatIf "would run: Stop-Service '$script:ServiceName'; sc.exe delete '$script:ServiceName'" -Block {
+      Stop-Service -Name $script:ServiceName -Force -ErrorAction SilentlyContinue
+      & sc.exe delete $script:ServiceName | Out-Null
+    }
+    Write-Log "removed service: $script:ServiceName"
+  }
 
   # Stop + remove the scheduled task (if any).
   $existing = Get-ScheduledTask -TaskName $script:TaskName -ErrorAction SilentlyContinue
@@ -310,8 +334,11 @@ function Invoke-Install {
 
   # --- service registration -----------------------------------------
   if ($NoService) {
-    Write-Log "-NoService set; skipping scheduled task registration"
+    Write-Log "-NoService set; skipping service registration"
+  } elseif ($UseService) {
+    Register-Service | Out-Null
   } else {
+    Write-Log "not elevated: registering a per-user logon task instead of a service (re-run as Administrator for a real service)"
     Register-ServiceTask
   }
 
@@ -320,12 +347,24 @@ function Invoke-Install {
   Write-Host "$script:BinName $Version is installed."
   Write-Host ""
   Write-Host "  binary:  $BinPath"
-  Write-Host "  config:  $ConfigDir  (created on first run via 'hermes-node pair')"
-  Write-Host "  service: Task Scheduler task '$script:TaskName' (triggers at logon)"
+  Write-Host "  config:  $ConfigPath  (created by 'hermes-node pair')"
+  if ($NoService) {
+    Write-Host "  service: none (-NoService)"
+  } elseif ($UseService) {
+    Write-Host "  service: Windows service '$script:ServiceName' (Automatic, restart on failure)"
+  } else {
+    Write-Host "  service: Task Scheduler task '$script:TaskName' (triggers at logon)"
+  }
   Write-Host ""
   Write-Host "Next step — pair this node with your Hermes Agent brain:"
   Write-Host ""
-  Write-Host "  $script:BinName pair --server <wss-url> --token <token>"
+  Write-Host "  $script:BinName pair --server <wss-url> --token <token> --config `"$ConfigPath`""
+  if ($UseService) {
+    Write-Host ""
+    Write-Host "Then start the service:"
+    Write-Host ""
+    Write-Host "  Start-Service $script:ServiceName"
+  }
   Write-Host ""
 }
 
@@ -354,6 +393,52 @@ function Add-ToUserPath {
 # ---------------------------------------------------------------------------
 # Service registration
 # ---------------------------------------------------------------------------
+
+# Real Windows service via the SCM. The binary detects SCM launch itself
+# (svc.IsWindowsService) and runs under the service dispatcher.
+function Register-Service {
+  $imagePath = "`"$BinPath`" run --config `"$ConfigPath`""
+
+  if ($DryRun) {
+    Write-Host "  [dry-run] would run: New-Service -Name '$script:ServiceName' -BinaryPathName '$imagePath' -StartupType Automatic"
+    return $true
+  }
+
+  $existing = Get-Service -Name $script:ServiceName -ErrorAction SilentlyContinue
+  if ($existing) {
+    & sc.exe stop $script:ServiceName | Out-Null
+    & sc.exe delete $script:ServiceName | Out-Null
+    Start-Sleep -Milliseconds 500
+  }
+
+  try {
+    New-Service -Name $script:ServiceName `
+      -BinaryPathName $imagePath `
+      -StartupType Automatic `
+      -DisplayName 'hermes-node' `
+      -Description 'Pairs this machine with a Hermes Agent brain over WSS' | Out-Null
+  } catch {
+    Write-Warn "service registration failed: $($_.Exception.Message)"
+    Write-Warn "falling back to a per-user scheduled task"
+    return (Register-ServiceTask)
+  }
+
+  # SCM-native restart policy: three restarts, 5s apart, reset after a day.
+  & sc.exe failure $script:ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+  Write-Log "service registered: $script:ServiceName (Automatic)"
+
+  if (Test-Path -LiteralPath $ConfigPath) {
+    try {
+      Start-Service -Name $script:ServiceName -ErrorAction Stop
+      Write-Log "service started"
+    } catch {
+      Write-Warn "service registered but did not start: $($_.Exception.Message)"
+    }
+  } else {
+    Write-Warn "no config at $ConfigPath yet — pair first, then run: Start-Service $script:ServiceName"
+  }
+  return $true
+}
 
 function Register-ServiceTask {
   if ($DryRun) {

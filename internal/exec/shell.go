@@ -1,5 +1,7 @@
+//go:build !windows
+
 // Package exec hosts the persistent shell executor used by hermes-node
-// to evaluate `exec` calls from the brain.
+// on Unix: `exec` calls from the brain run in a persistent bash.
 //
 // The shell is a long-lived `bash -i` subprocess held open over a
 // stdin pipe; each Run writes one command terminated by an in-band
@@ -34,8 +36,6 @@ package exec
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -45,17 +45,6 @@ import (
 	"sync"
 	"time"
 )
-
-// ErrClosed is returned by Run after Close has been called or the
-// underlying bash process has exited. Callers can use errors.Is to
-// distinguish "session is gone" from genuine command failures.
-var ErrClosed = errors.New("shell: session is closed")
-
-// DefaultMaxOutputBytes is the per-call stdout cap enforced by the
-// demuxer at ingest time. Matches wire.MaxOutputBytes (10 MB) so the
-// two layers of defense agree — the demuxer caps at read time, and
-// handler_exec.go caps again at egress.
-const DefaultMaxOutputBytes = 10 * 1024 * 1024
 
 // maxStderrBytes is the cap on accumulated stderr per session. When
 // exceeded, further stderr is silently dropped to prevent OOM. The
@@ -807,14 +796,4 @@ func waitWithTimeout(ch <-chan struct{}, timeout time.Duration) bool {
 	case <-t.C:
 		return false
 	}
-}
-
-// randomID returns a hex-encoded n-byte random identifier. Used
-// for the session id that goes into the CWD marker.
-func randomID(n int) (string, error) {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
 }

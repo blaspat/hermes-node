@@ -320,6 +320,12 @@ func runDetach(configPath string, args []string, stderr io.Writer) int {
 // only listens for OS signals, which a unit test can't easily send
 // to its own goroutine without subprocess gymnastics.
 func runRunWithSignalCtx(configPath string, stdout, stderr io.Writer) int {
+	// When the process was started by the Windows Service Control
+	// Manager, the SCM owns lifecycle signalling: run under its
+	// dispatcher and ignore the (non-deliverable) Unix signals.
+	if code, ok := maybeRunAsWindowsService(configPath, stdout, stderr); ok {
+		return code
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	return runRun(ctx, configPath, stdout, stderr)

@@ -83,7 +83,7 @@ The `scripts/build.sh` script cross-compiles for these targets:
 | Windows | amd64  | `hermes-node-windows-amd64.exe` |
 | Windows | arm64  | `hermes-node-windows-arm64.exe` |
 
-**Confirmed platforms:** Linux (amd64) and macOS (amd64 + arm64). Windows builds but is not yet end-to-end tested (requires WSL or Git Bash for the shell executor).
+**Confirmed platforms:** Linux (amd64), macOS (amd64 + arm64) and Windows (amd64 + arm64, native: PowerShell exec, SCM service). On Windows, `exec` calls run through `powershell.exe` — no WSL, no Git Bash, no NSSM.
 
 ## Subcommands
 
@@ -179,7 +179,7 @@ hermes-node uninstall --dry-run             # preview without making changes
 **Per-platform service removal:**
 - **Linux:** `systemctl --user disable --now hermes-node.service`, then deletes `~/.config/systemd/user/hermes-node.service`
 - **macOS:** `launchctl unload`, then deletes `~/Library/LaunchAgents/com.blaspat.hermes-node.plist`
-- **Windows:** Use `install.ps1 --Uninstall` (Task Scheduler removal)
+- **Windows:** `install.ps1 -Uninstall` (stops and deletes the `hermes-node` service, or the logon task if the install was per-user)
 
 The config directory (`~/.hermes-node/`) is left in place by default. Pass `--purge` to also remove all config, tokens, and audit logs.
 
