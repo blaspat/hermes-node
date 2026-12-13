@@ -1,3 +1,5 @@
+//go:build !windows
+
 // Package exec tests — persistent shell executor.
 //
 // Tests assert the public contract (Run returns stdout + exit + err,
